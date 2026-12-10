@@ -1,0 +1,29 @@
+_format_version: "3.0"
+_transform: true
+
+services:
+  - name: entity-service
+    url: http://entity-service:8081
+    routes:
+      - name: entity-routes
+        paths:
+          - /api/menu
+          - /api/tables
+        strip_path: false
+
+  - name: task-service
+    url: http://task-service:8082
+    routes:
+      - name: task-routes
+        paths:
+          - /api/orders
+        strip_path: false
+
+  - name: kds-service
+    url: http://kds-service:8083
+    routes:
+      - name: kds-routes
+        paths:
+          - /api/kds
+          - /ws/kds
+        strip_path: false
