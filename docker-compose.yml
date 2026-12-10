@@ -1,0 +1,182 @@
+services:
+  redpanda-0:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.1.7
+    container_name: redpanda-0
+    command:
+      - redpanda
+      - start
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda-0:9092,external://localhost:19092
+      - --pandaproxy-addr internal://0.0.0.0:8082,external://0.0.0.0:18082
+      - --advertise-pandaproxy-addr internal://redpanda-0:8082,external://localhost:18082
+      - --schema-registry-addr internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --rpc-addr redpanda-0:33145
+      - --advertise-rpc-addr redpanda-0:33145
+      - --mode dev-container
+      - --smp 1
+      - --default-log-level=info
+    volumes:
+      - redpanda-0:/var/lib/redpanda/data
+    ports:
+      - "18081:18081"
+      - "18082:18082"
+      - "19092:19092"
+      - "19644:9644"
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - app_network
+
+  redpanda-console:
+    image: docker.redpanda.com/redpandadata/console:v2.6.0
+    container_name: redpanda-console
+    entrypoint: /bin/sh
+    command: -c 'echo "$$CONSOLE_CONFIG_FILE" > /tmp/config.yml; /app/console'
+    environment:
+      CONFIG_FILEPATH: /tmp/config.yml
+      CONSOLE_CONFIG_FILE: |
+        kafka:
+          brokers: ["redpanda-0:9092"]
+          schemaRegistry:
+            enabled: true
+            urls: ["http://redpanda-0:8081"]
+        redpanda:
+          adminApi:
+            enabled: true
+            urls: ["http://redpanda-0:9644"]
+    ports:
+      - "8080:8080"
+    depends_on:
+      redpanda-0:
+        condition: service_healthy
+    networks:
+      - app_network
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: app-postgres
+    environment:
+      POSTGRES_USER: app_user
+      POSTGRES_PASSWORD: app_password
+      POSTGRES_DB: ordering_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app_user -d ordering_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - app_network
+
+  kong:
+    image: kong:3.7-alpine
+    container_name: kong-gateway
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /kong/declarative/kong.yml
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_ADMIN_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+      KONG_ADMIN_ERROR_LOG: /dev/stderr
+      KONG_ADMIN_LISTEN: 0.0.0.0:8001
+      KONG_PROXY_LISTEN: 0.0.0.0:8000 http2
+    volumes:
+      - ./kong/kong.yml:/kong/declarative/kong.yml:ro
+    ports:
+      - "8000:8000"
+      - "8001:8001"
+    depends_on:
+      - entity-service
+      - task-service
+      - kds-service
+    networks:
+      - app_network
+
+  entity-service:
+    build: ./services/entity
+    container_name: entity-service
+    environment:
+      PORT: "8081"
+      DATABASE_URL: postgres://app_user:app_password@postgres:5432/ordering_db?sslmode=disable
+      KAFKA_BROKERS: redpanda-0:9092
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda-0:
+        condition: service_healthy
+    networks:
+      - app_network
+
+  task-service:
+    build: ./services/task
+    container_name: task-service
+    environment:
+      PORT: "8082"
+      DATABASE_URL: postgres://app_user:app_password@postgres:5432/ordering_db?sslmode=disable
+      KAFKA_BROKERS: redpanda-0:9092
+      KAFKA_TOPIC_ORDERS_CREATED: orders.created
+      KAFKA_TOPIC_ORDERS_STATUS: orders.status-changed
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda-0:
+        condition: service_healthy
+    networks:
+      - app_network
+
+  kds-service:
+    build: ./services/kds
+    container_name: kds-service
+    environment:
+      PORT: "8083"
+      DATABASE_URL: postgres://app_user:app_password@postgres:5432/ordering_db?sslmode=disable
+      KAFKA_BROKERS: redpanda-0:9092
+      KAFKA_CONSUMER_GROUP: kds-consumer-group
+      KAFKA_TOPIC_ORDERS_CREATED: orders.created
+      KAFKA_TOPIC_ORDERS_STATUS: orders.status-changed
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda-0:
+        condition: service_healthy
+    networks:
+      - app_network
+
+  customer-web:
+    build: ./apps/customer-web
+    container_name: customer-web
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - kong
+    networks:
+      - app_network
+
+  kds-web:
+    build: ./apps/kds-web
+    container_name: kds-web
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+      NEXT_PUBLIC_WS_URL: ws://localhost:8000/ws/kds
+    ports:
+      - "3001:3001"
+    depends_on:
+      - kong
+    networks:
+      - app_network
+
+volumes:
+  redpanda-0:
+  pg_data:
+
+networks:
+  app_network:
+    driver: bridge
